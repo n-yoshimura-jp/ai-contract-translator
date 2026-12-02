@@ -109,7 +109,7 @@ ANTHROPIC_API_KEY=sk-ant-...
 INPUT_FILE = "input/秘密保持契約書.pdf"
 ```
 
-リポジトリ直下に置いた `*.pdf` / `*.docx` / `*.txt` も `.gitignore` で除外していますが、機密文書は `input/` に集約することを推奨します。
+`*.pdf` / `*.docx` / `*.doc` / `*.txt` はどの階層に置いても `.gitignore` で除外しています(例外は `samples/sample_contract_*` と `requirements.txt` のみ)。それでも機密文書は `input/` に集約することを推奨します。
 
 ## 注意事項
 

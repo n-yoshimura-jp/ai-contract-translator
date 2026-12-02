@@ -48,14 +48,14 @@ output/
 # 翻訳したい実ファイルの置き場所。ここに入れればコミットされない
 input/
 
-# 念のため、リポジトリ直下に置かれた文書ファイルも除外する
-# (samples/ 配下のサンプルは明示的に除外解除)
-/*.pdf
-/*.docx
-/*.doc
-/*.txt
-!requirements.txt
-!/samples/**
+# 文書ファイルはどの階層に置いても除外する(公開リポジトリのため)
+# 例外は架空のサンプルと requirements.txt だけ
+*.pdf
+*.docx
+*.doc
+*.txt
+!/requirements.txt
+!/samples/sample_contract_*
 
 # ログ
 *.log
