@@ -92,6 +92,8 @@ ANTHROPIC_API_KEY=sk-ant-...
 ├── translate_ocr_en2ja.py   # 英→日翻訳(OCR/vision版、PDF専用)
 ├── translate_ocr_ja2en.py   # 日→英翻訳(OCR/vision版、PDF専用)
 ├── review_translation.py    # 翻訳品質チェック(誤訳・翻訳漏れ検出)
+├── common.py                # 共通処理(読み込み・分割・API呼び出し・出力)
+├── test_common.py           # common.py のテスト(python -m unittest test_common)
 ├── samples/                 # サンプル契約書(入力例。架空の内容)
 ├── input/                   # 実案件の原本置き場(gitignore済み。要作成)
 ├── output/                  # 翻訳結果の出力先(自動生成。gitignore済み)
@@ -113,4 +115,4 @@ INPUT_FILE = "input/秘密保持契約書.pdf"
 
 - OCR版(`translate_ocr_*.py`)は各ページを画像として処理するため、テキスト版よりAPIトークン消費(料金)が多くなります。
 - Anthropic APIの制約上、1リクエストあたり最大600ページ/32MBまでのため、OCR版は内部で自動バッチ分割しています(5ページずつ処理)。
-- 翻訳スクリプトは Claude Sonnet 5.5 専用の設定(thinking なし)を使っています。`DEFAULT_MODEL` を変更する場合は、`thinking={"type": "between_tools"}` の行も削除してください。
+- 翻訳スクリプトは Claude Sonnet 5.5 専用の設定(thinking なし、`thinking="between_tools"`)を使っています。`common.py` の `MODEL` を別のモデルに変更する場合は、`ask_claude()` の呼び出しで `thinking="adaptive"` を指定してください。

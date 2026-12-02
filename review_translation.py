@@ -19,10 +19,7 @@ Claudeのvision機能で自動的に転写(OCR)してから比較します。
     2. 実行: python review_translation.py
 """
 
-import base64
-import io
 import json
-import os
 import re
 import sys
 import time
@@ -31,9 +28,9 @@ from collections import Counter
 from pathlib import Path
 
 import anthropic
-from dotenv import load_dotenv
 
-load_dotenv()
+from common import (EN_ENCODINGS, JA_ENCODINGS, ScannedPDFError, ask_claude, clean_path,
+                    get_client, input_path, pdf_block, read_source, split_pdf)
 
 # ===========================================================================
 # ★★★ 設定(ここを編集してください)★★★
@@ -55,8 +52,6 @@ DEFAULT_MODEL = "claude-sonnet-5-5"
 # ---------------------------------------------------------------------------
 TRANSCRIBE_MODEL = "claude-sonnet-5-5"  # スキャンPDFの転写(OCR)用(コスト重視)
 TRANSCRIBE_PAGES_PER_BATCH = 10     # 転写時に1回で処理するページ数
-MAX_TOKENS_PER_CALL = 32000  # レビューはthinkingが有効で同じ予算を消費するため増量
-MAX_RETRIES = 3
 MAX_TOTAL_CHARS = 150_000  # 原文+翻訳文の合計がこれを超える場合は警告
 
 SYSTEM_PROMPT = """You are a senior bilingual reviewer specializing in \
@@ -165,32 +160,6 @@ If there are no issues, return an empty "issues" array.
 # ---------------------------------------------------------------------------
 # 1. ファイル読み込み(PDF / docx / txt)
 # ---------------------------------------------------------------------------
-def read_source(path: Path) -> str:
-    suffix = path.suffix.lower()
-    if suffix == ".pdf":
-        import pdfplumber
-        with pdfplumber.open(path) as pdf:
-            text = "\n\n".join((p.extract_text() or "") for p in pdf.pages).strip()
-        return text  # スキャンPDFの場合は空文字を返す(呼び出し側で転写にフォールバック)
-    if suffix == ".docx":
-        from docx import Document
-        doc = Document(str(path))
-        parts = [p.text for p in doc.paragraphs]
-        for table in doc.tables:
-            for row in table.rows:
-                parts.append(" | ".join(c.text.strip() for c in row.cells))
-        return "\n".join(parts).strip()
-    if suffix in (".txt", ".text", ".md"):
-        for enc in ("utf-8", "utf-8-sig", "cp932", "shift_jis", "euc-jp",
-                    "cp1252", "latin-1"):
-            try:
-                return path.read_text(encoding=enc).strip()
-            except (UnicodeDecodeError, UnicodeError):
-                continue
-        raise ValueError(f"{path.name}: 文字コードを判別できませんでした。")
-    raise ValueError(f"未対応のファイル形式です: {suffix}")
-
-
 def is_japanese(text: str) -> bool:
     jp = len(re.findall(r"[\u3041-\u30FF\u4E00-\u9FFF]", text))
     return jp > len(text) * 0.1
@@ -209,97 +178,31 @@ TRANSCRIBE_PROMPT = (
 )
 
 
-def get_client() -> anthropic.Anthropic:
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        sys.exit(
-            "エラー: ANTHROPIC_API_KEY が見つかりません。\n"
-            "  .env ファイルに ANTHROPIC_API_KEY=sk-ant-... を記述してください。"
-        )
-    return anthropic.Anthropic(api_key=api_key)
-
-
-def _pdf_batches(path: Path, pages_per_batch: int) -> list[bytes]:
-    from pypdf import PdfReader, PdfWriter
-    reader = PdfReader(str(path))
-    batches = []
-    for start in range(0, len(reader.pages), pages_per_batch):
-        writer = PdfWriter()
-        for page in reader.pages[start: start + pages_per_batch]:
-            writer.add_page(page)
-        buf = io.BytesIO()
-        writer.write(buf)
-        batches.append(buf.getvalue())
-    return batches
-
-
 def transcribe_scanned_pdf(path: Path, client: anthropic.Anthropic) -> str:
     """テキスト層のないPDFをvision機能で転写する(翻訳はしない)。"""
-    batches = _pdf_batches(path, TRANSCRIBE_PAGES_PER_BATCH)
+    batches = split_pdf(path, TRANSCRIBE_PAGES_PER_BATCH)
     print(f"  スキャンPDFを転写中({len(batches)} バッチ、"
           f"モデル: {TRANSCRIBE_MODEL})...")
     parts = []
-    for i, pdf_bytes in enumerate(batches, 1):
-        pdf_b64 = base64.standard_b64encode(pdf_bytes).decode("utf-8")
-        last_error = None
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                with client.messages.stream(
-                    model=TRANSCRIBE_MODEL,
-                    max_tokens=MAX_TOKENS_PER_CALL,
-                    # 転写に thinking は不要(トークン節約)。
-                    # "between_tools" は Sonnet 5.5 専用のため、モデルを変えたら削除する
-                    thinking={"type": "between_tools"},
-                    output_config={"effort": "high"},
-                    messages=[{
-                        "role": "user",
-                        "content": [
-                            {"type": "document",
-                             "source": {"type": "base64",
-                                        "media_type": "application/pdf",
-                                        "data": pdf_b64}},
-                            {"type": "text", "text": TRANSCRIBE_PROMPT},
-                        ],
-                    }],
-                ) as stream:
-                    text = stream.get_final_text()
-                    final = stream.get_final_message()
-                    if final.stop_reason == "refusal":
-                        raise RuntimeError(
-                            f"モデルが転写を拒否しました: {final.stop_details}")
-                    if final.stop_reason == "max_tokens":
-                        print("  [警告] 転写が max_tokens に達しました。"
-                              "途中で切れている可能性があります"
-                              "(TRANSCRIBE_PAGES_PER_BATCH を小さくしてください)。")
-                    parts.append(text.strip())
-                break
-            except anthropic.AuthenticationError:
-                sys.exit(
-                    "エラー: APIキーが無効です(401)。"
-                    ".env の ANTHROPIC_API_KEY を確認してください。"
-                )
-            except anthropic.APIError as e:
-                last_error = e
-                wait = 2 ** attempt
-                print(f"  [警告] API エラー(試行 {attempt}/{MAX_RETRIES}): {e}")
-                time.sleep(wait)
-        else:
-            raise RuntimeError(f"転写に失敗しました: {last_error}")
+    for i, data in enumerate(batches, 1):
+        parts.append(ask_claude(
+            client,
+            [pdf_block(data), {"type": "text", "text": TRANSCRIBE_PROMPT}],
+            model=TRANSCRIBE_MODEL,
+        ))
         print(f"  転写バッチ {i}/{len(batches)} 完了")
     return "\n".join(parts)
 
 
-def load_document(path: Path, client_holder: dict) -> str:
-    """ファイルを読み込む。テキスト層のないPDFは自動的に転写する。"""
-    text = read_source(path)
-    if not text and path.suffix.lower() == ".pdf":
-        print(f"  {path.name}: テキスト層なし → visionで転写(OCR)します")
-        if client_holder.get("client") is None:
-            client_holder["client"] = get_client()
-        text = transcribe_scanned_pdf(path, client_holder["client"])
-        if not text:
-            sys.exit(f"エラー: {path.name} の転写結果が空でした。")
-    elif not text:
+def load_document(path: Path, client: anthropic.Anthropic) -> str:
+    """ファイルを読み込む。画像のページを含むPDFは自動的に転写する。"""
+    try:
+        # 原文・翻訳のどちらが日本語か分からないため、両方の文字コードを試す
+        text = read_source(path, JA_ENCODINGS + EN_ENCODINGS)
+    except ScannedPDFError:
+        print(f"  {path.name}: テキスト層のないページあり → visionで転写(OCR)します")
+        text = transcribe_scanned_pdf(path, client)
+    if not text:
         sys.exit(f"エラー: {path.name} からテキストを取得できませんでした。")
     return text
 
@@ -316,7 +219,7 @@ MONTHS = {
 
 def extract_numbers(text: str) -> Counter:
     """比較用に数値を正規化して抽出する(全角→半角、月名→数字、カンマ除去)。"""
-    t = text.translate(str.maketrans("0123456789", "0123456789"))
+    t = text.translate(str.maketrans("０１２３４５６７８９，", "0123456789,"))
     # 月名は直後に数字が続く場合のみ変換する(助動詞 "may" などの誤変換防止)
     for name, num in MONTHS.items():
         t = re.sub(rf"\b{name}\b(?=\s*\d)", f" {num} ", t, flags=re.IGNORECASE)
@@ -401,50 +304,17 @@ def parse_json_response(raw: str) -> dict:
 
 
 def ai_review(source: str, translation: str, model: str,
-              client: anthropic.Anthropic | None = None) -> dict:
-    client = client or get_client()
-
+              client: anthropic.Anthropic) -> dict:
     user_text = (REVIEW_PROMPT
                  .replace("{SOURCE}", source)
                  .replace("{TRANSLATION}", translation))
-
-    last_error = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            with client.messages.stream(
-                model=model,
-                max_tokens=MAX_TOKENS_PER_CALL,
-                # レビューは判断が必要なため thinking(adaptive)を使う。
-                # effort は high 必須。実測(2026-09、誤り8件を仕込んだ訳文)で
-                # high は全件検出・誤検出0、medium は重要な漏れを「軽微」に
-                # 格下げし誤検出も出た(Opus 5.5 は既定が medium なので明示が必要)
-                thinking={"type": "adaptive"},
-                output_config={"effort": "high"},
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": user_text}],
-            ) as stream:
-                text = stream.get_final_text()
-                final = stream.get_final_message()
-                if final.stop_reason == "refusal":
-                    raise RuntimeError(
-                        f"モデルがレビューを拒否しました: {final.stop_details}")
-                if final.stop_reason == "max_tokens":
-                    print("  [警告] レビュー結果が max_tokens に達しました。"
-                          "指摘が途中で切れ、JSON解析に失敗する可能性があります"
-                          "(文書を分割してレビューしてください)。")
-                return parse_json_response(text)
-        except anthropic.AuthenticationError:
-            sys.exit(
-                "エラー: APIキーが無効です(401)。"
-                ".env の ANTHROPIC_API_KEY を確認してください。"
-            )
-        except anthropic.APIError as e:
-            last_error = e
-            wait = 2 ** attempt
-            print(f"  [警告] API エラー(試行 {attempt}/{MAX_RETRIES}): {e}")
-            print(f"  {wait} 秒待機してリトライします...")
-            time.sleep(wait)
-    raise RuntimeError(f"AIレビューに失敗しました: {last_error}")
+    # レビューは判断が必要なため thinking(adaptive)を使う。
+    # effort は high 必須(ask_claude で指定)。実測(2026-09、誤り8件を仕込んだ訳文)で
+    # high は全件検出・誤検出0、medium は重要な漏れを「軽微」に
+    # 格下げし誤検出も出た(Opus 5.5 は既定が medium なので明示が必要)
+    text = ask_claude(client, user_text, system=SYSTEM_PROMPT,
+                      model=model, thinking="adaptive")
+    return parse_json_response(text)
 
 
 # ---------------------------------------------------------------------------
@@ -552,28 +422,17 @@ def build_report(source_path: Path, trans_path: Path,
 # ---------------------------------------------------------------------------
 # メイン処理
 # ---------------------------------------------------------------------------
-def clean_path(raw: str) -> str:
-    s = raw.strip().strip('"').strip("'")
-    s = s.replace("\\ ", " ")
-    return os.path.expanduser(s)
-
-
 def main() -> None:
-    source_path = Path(clean_path(SOURCE_FILE))
-    trans_path = Path(clean_path(TRANSLATED_FILE))
-    for p, label in ((source_path, "SOURCE_FILE"), (trans_path, "TRANSLATED_FILE")):
-        if not p.exists():
-            sys.exit(f"エラー: ファイルが見つかりません: {p}\n"
-                     f"  スクリプト先頭の {label} を確認してください。")
-
-    output_dir = Path(clean_path(OUTPUT_DIR))
+    source_path = input_path(SOURCE_FILE, "SOURCE_FILE")
+    trans_path = input_path(TRANSLATED_FILE, "TRANSLATED_FILE")
+    output_dir = clean_path(OUTPUT_DIR)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    client_holder: dict = {"client": None}
+    client = get_client()
     print(f"原文を読み込み中: {source_path}")
-    source = load_document(source_path, client_holder)
+    source = load_document(source_path, client)
     print(f"翻訳を読み込み中: {trans_path}")
-    translation = load_document(trans_path, client_holder)
+    translation = load_document(trans_path, client)
 
     total = len(source) + len(translation)
     if total > MAX_TOTAL_CHARS:
@@ -586,8 +445,7 @@ def main() -> None:
         print(f"  {f}")
 
     print(f"\n--- AIレビュー({DEFAULT_MODEL})を実行中... ---")
-    ai = ai_review(source, translation, DEFAULT_MODEL,
-                   client=client_holder.get("client"))
+    ai = ai_review(source, translation, DEFAULT_MODEL, client)
 
     report = build_report(source_path, trans_path, mech, ai, DEFAULT_MODEL)
     # 実行時刻を先頭に付けて、上書きせず時系列に並ぶようにする
